@@ -12,7 +12,6 @@
  * Logic: HandsFreeTracker (src/lib/HandsFreeHifdhService.ts). Recognition: useRecitation (on-device, nothing
  * recorded or kept). Prompts: the Salat Mode's Sheikh player (src/lib/sheikhPrompt.ts).
  */
-import { cn } from "@/lib/utils";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Bluetooth, Headphones, Pause, Play, Smartphone, Square, Volume2 } from "lucide-react";
 import { GlowStart, StudioCard, StudioShell, StudioSlider, studioChoice } from "@/components/companion/Studio";
@@ -29,7 +28,9 @@ import { playPrompt, stopPrompt } from "@/lib/sheikhPrompt";
 import { playCompletionChime } from "@/lib/chime";
 import { successHaptic } from "@/lib/haptics";
 import { assetUrl } from "@/lib/assets";
-import { promptSpan, salatVerse, trailingErrors, SILENCE_RANGE_MS, type PromptMode, type SalatVerse } from "@/lib/SalatPrayerTracker";
+import { salatVerse, trailingErrors, verseSpan, SILENCE_RANGE_MS, type SalatVerse } from "@/lib/SalatPrayerTracker";
+import { HIFDH_PAUSE_MS, type HifdhReason } from "@/lib/hifdhCorrection";
+import { HifdhPromptLine, HifdhRuleNote } from "@/components/companion/HifdhNote";
 import { SALAT_RECITERS } from "@/components/SalatModeView";
 import {
   HandsFreeTracker, IDLE_OPTIONS_MS, addHandsFreeLog, applyAudioRoute, hasBluetooth, listAudioDevices, loadHandsFreeLog,
@@ -37,19 +38,21 @@ import {
 } from "@/lib/HandsFreeHifdhService";
 
 const STORE_KEY = "hifz.handsfree.v1";
-type Prefs = { reciterId: string; silenceMs: number; promptMode: PromptMode; idleMs: number; volume: number; route: AudioRoute };
+type Prefs = { reciterId: string; silenceMs: number; idleMs: number; volume: number; route: AudioRoute; v?: number };
+/** v58: settings saved before the Hifdh correction (3.5 s, word prompts) start with the new 1-second delay. */
+const PREFS_VERSION = 58;
 function loadPrefs(globalReciter: string): Prefs {
-  const d: Prefs = { reciterId: SALAT_RECITERS.some((r) => r.id === globalReciter) ? globalReciter : "alafasy", silenceMs: 3500, promptMode: "words", idleMs: 15_000, volume: 0.5, route: "auto" };
+  const d: Prefs = { reciterId: SALAT_RECITERS.some((r) => r.id === globalReciter) ? globalReciter : "alafasy", silenceMs: HIFDH_PAUSE_MS, idleMs: 15_000, volume: 0.5, route: "auto", v: PREFS_VERSION };
   try {
     const r = JSON.parse(localStorage.getItem(STORE_KEY) ?? "null") as Partial<Prefs> | null;
     if (!r) return d;
     return {
       reciterId: SALAT_RECITERS.some((x) => x.id === r.reciterId) ? r.reciterId! : d.reciterId,
-      silenceMs: Math.min(SILENCE_RANGE_MS[1], Math.max(SILENCE_RANGE_MS[0], Number(r.silenceMs) || d.silenceMs)),
-      promptMode: r.promptMode === "ayah" ? "ayah" : "words",
+      silenceMs: r.v !== PREFS_VERSION ? d.silenceMs : Math.min(SILENCE_RANGE_MS[1], Math.max(SILENCE_RANGE_MS[0], Number(r.silenceMs) || d.silenceMs)),
       idleMs: (IDLE_OPTIONS_MS as readonly number[]).includes(Number(r.idleMs)) ? Number(r.idleMs) : d.idleMs,
       volume: Math.min(1, Math.max(0.05, Number(r.volume) || d.volume)),
       route: r.route === "bluetooth" || r.route === "speaker" ? r.route : "auto",
+      v: PREFS_VERSION,
     };
   } catch { return d; }
 }
@@ -99,7 +102,7 @@ export function HandsFreeHifdhView({ onClose, switcher }: { onClose: () => void;
   const rec = useRecitation(targets, { phonemeRefs: refs, forceLive: true, keepAudio: false, background: true });
 
   const tracker = useRef(new HandsFreeTracker());
-  useEffect(() => { tracker.current.setConfig({ silenceMs: prefs.silenceMs, promptMode: prefs.promptMode, idleMs: prefs.idleMs }); }, [prefs.silenceMs, prefs.promptMode, prefs.idleMs]);
+  useEffect(() => { tracker.current.setConfig({ silenceMs: prefs.silenceMs, idleMs: prefs.idleMs }); }, [prefs.silenceMs, prefs.idleMs]);
   const live = useRef({ rec, verses, prefs, mushaf, prompting, paused });
   live.current = { rec, verses, prefs, mushaf, prompting, paused };
   const stale = useRef<string | null>(null);
@@ -121,16 +124,30 @@ export function HandsFreeHifdhView({ onClose, switcher }: { onClose: () => void;
     try { if ("mediaSession" in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: text, artist: "Quran Muallem", album: t("hfTitle") }); } catch { /* unsupported */ }
   }, [t]);
 
-  const prompt = useCallback(async (token: number, reason: "stall" | "mistake", mode: PromptMode) => {
+  /**
+   * v58: the Sheikh recites the whole verse, then the verse is judged afresh from its start (a new attempt
+   * with a fresh transcript) and listening goes on at once — the same mistake brings him again.
+   */
+  const [lastReason, setLastReason] = useState<HifdhReason | null>(null);
+  const prompt = useCallback(async (verse: number, reason: HifdhReason) => {
     const { verses: vs, prefs: p, rec: r } = live.current;
-    const span = promptSpan(vs, token, mode, reason);
-    if (!span) return;
-    setPrompting(true);
+    const span = verseSpan(vs, verse);
+    if (!span) { tracker.current.retry(Date.now()); return; }
+    setPrompting(true); setLastReason(reason);
     if (r.canPause) r.pause();
-    try { await playPrompt({ reciterId: p.reciterId, surah: span.surah, ayah: span.ayah, fromWord: span.fromWord, toWord: span.toWord, words: vs.find((v) => v.surah === span.surah && v.ayah === span.ayah)?.words.length ?? 1, volume: p.volume }); } catch { /* offline */ }
-    if (r.canPause && !live.current.paused && tracker.current.state !== "OFF") live.current.rec.resume();
+    try { await playPrompt({ reciterId: p.reciterId, surah: span.surah, ayah: span.ayah, fromWord: span.fromWord, toWord: span.toWord, words: span.toWord, volume: p.volume }); } catch { /* offline */ }
+    const { rec: r2, mushaf: m } = live.current;
+    if (m && tracker.current.state === "ACTIVE_MEMORIZATION") {
+      setVerses(versesFrom(m, span.surah, span.ayah));
+      stale.current = r2.transcript;
+      const pos = rawLen();
+      if (pos > 0) r2.rebaseBy(pos);
+      r2.forgetMistakes();
+    }
+    tracker.current.retry(Date.now());
+    if (r2.canPause && !live.current.paused && tracker.current.state !== "OFF") r2.resume();
     setPrompting(false);
-  }, []);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const apply = useCallback((events: HandsFreeEvent[]) => {
     for (const e of events) {
@@ -147,7 +164,7 @@ export function HandsFreeHifdhView({ onClose, switcher }: { onClose: () => void;
       } else if (e.type === "locked") {
         void playCompletionChime(0.08); void successHaptic();
         pushStatus(status("ACTIVE_MEMORIZATION", e));
-      } else if (e.type === "prompt") void prompt(e.token, e.reason, e.mode);
+      } else if (e.type === "prompt") void prompt(e.verse, e.reason);
       else if (e.type === "idle" && e.entry) setLog(addHandsFreeLog(e.entry));
     }
   }, [prompt, pushStatus, status]);
@@ -219,7 +236,7 @@ export function HandsFreeHifdhView({ onClose, switcher }: { onClose: () => void;
       const { rec: r, prefs: p, prompting: busy, paused: ps, verses: vs } = live.current;
       if (!r.listening || ps) return;
       const ayahOfToken = (tok: number) => { let k = tok; for (const v of vs) { if (k < v.tokenWord.length) return v.ayah; k -= v.tokenWord.length; } return null; };
-      apply(tracker.current.tick({ now, match: r.match, voiced: r.voicedLast(p.silenceMs / 1000), prompting: busy, ayahOfToken }));
+      apply(tracker.current.tick({ now, match: r.match, voiced: r.voicedLast(p.silenceMs / 1000), prompting: busy, ayahOfToken, tokensPerVerse: vs.map((v) => v.tokenWord.length) }));
     };
     const id = setInterval(step, 250);
     // v49: with the screen off the page's timers are throttled — the microphone chunks keep the clock going.
@@ -251,7 +268,7 @@ export function HandsFreeHifdhView({ onClose, switcher }: { onClose: () => void;
       return next;
     });
   }, [pushStatus, status, t]);
-  const repeatPrompt = useCallback(() => apply(tracker.current.repeat(Date.now(), live.current.rec.match)), [apply]);
+  const repeatPrompt = useCallback(() => apply(tracker.current.repeat(Date.now(), live.current.rec.match, live.current.verses.map((v) => v.tokenWord.length))), [apply]);
   useEffect(() => {
     if (!running) return;
     let handle: { remove: () => Promise<void> } | null = null;
@@ -278,7 +295,7 @@ export function HandsFreeHifdhView({ onClose, switcher }: { onClose: () => void;
   const start = () => {
     stopPrompt();
     userStop.current = false; stale.current = null;
-    tracker.current = new HandsFreeTracker({ silenceMs: prefs.silenceMs, promptMode: prefs.promptMode, idleMs: prefs.idleMs });
+    tracker.current = new HandsFreeTracker({ silenceMs: prefs.silenceMs, idleMs: prefs.idleMs });
     void applyAudioRoute(prefs.route);
     keepAlive(true);
     void backgroundAudio().then((p) => p?.startHandsFree({ title: t("hfTitle"), text: t("hfWaiting") })).catch(() => {});
@@ -329,7 +346,7 @@ export function HandsFreeHifdhView({ onClose, switcher }: { onClose: () => void;
             {paused ? t("hfPaused") : state === "ACTIVE_MEMORIZATION" ? t("hfFollowing") : t("hfWaiting")}
           </p>
           {loc && state === "ACTIVE_MEMORIZATION" && <p className="font-arabic text-lg text-emerald-400/80" data-hf-surah={loc.surah}>سورة {getSurahMeta(loc.surah)?.nameArabic}</p>}
-          {prompting && <p className="text-xs text-amber-700" data-hf-prompting="">{t("salatPrompting")}</p>}
+          {prompting && <HifdhPromptLine reason={lastReason} className="text-xs text-amber-700" data={{ "data-hf-prompting": "" }} />}
           {rec.error && <p className="max-w-xs text-xs text-red-800">{t(rec.error)}</p>}
           <p className="max-w-xs text-xs leading-relaxed text-neutral-600">{t("hfRunningHint")}</p>
         </div>
@@ -381,16 +398,7 @@ export function HandsFreeHifdhView({ onClose, switcher }: { onClose: () => void;
         </div>
         <StudioSlider id="hf-silence" label={t("salatSilence")} value={prefs.silenceMs} display={`${(prefs.silenceMs / 1000).toFixed(1)} s`}
           min={SILENCE_RANGE_MS[0]} max={SILENCE_RANGE_MS[1]} step={500} onChange={(v) => setPrefs({ silenceMs: v })} data={{ "data-hf-silence": "" }} />
-        <p className="text-[0.98rem] font-semibold sx-ink">{t("salatPromptLength")}</p>
-        <div className="grid grid-cols-2 gap-2" role="radiogroup">
-          {(["words", "ayah"] as const).map((m) => (
-            <button key={m} type="button" role="radio" aria-checked={prefs.promptMode === m} onClick={() => setPrefs({ promptMode: m })} className={studioChoice(prefs.promptMode === m)} data-hf-mode={m}>
-              {/* v55: localized in all 13 languages (was hard-coded Arabic) */}
-              <span className={cn("block font-bold", language === "ar" || language === "ur" ? "font-arabic" : undefined)}>{t(m === "words" ? "promptWords" : "promptAyah")}</span>
-              <span className="block text-xs font-medium opacity-75">{t(m === "words" ? "promptWordsSub" : "promptAyahSub")}</span>
-            </button>
-          ))}
-        </div>
+        <HifdhRuleNote />
         <p className="text-[0.98rem] font-semibold sx-ink">{t("hfIdle")}</p>
         <div className="grid grid-cols-2 gap-2" role="radiogroup">
           {IDLE_OPTIONS_MS.map((ms) => (

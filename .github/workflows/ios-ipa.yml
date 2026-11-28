@@ -1,0 +1,223 @@
+# Baut eine iOS-.ipa in der Cloud (macOS-Runner) – ohne eigenen Mac.
+# Start: GitHub → Actions → "iOS IPA" → "Run workflow" (Export-Methode wählen) – oder Tag `ios-v*` pushen.
+# Ergebnis: Release-Asset (Seite "Releases") + Workflow-Artefakt "quran-muallem-ipa-…".
+#
+# Anleitung, Secrets und Export-Methoden: docs/ios-ipa.md
+#
+#   unsigned     ohne Apple-Konto/Secrets; zum Installieren mit AltStore / Sideloadly (signiert mit deiner Apple-ID)
+#   development  Testgeräte aus dem Development-Profil (UDIDs)
+#   ad-hoc       Testgeräte aus dem Ad-hoc-Profil (UDIDs), Installation per Link/Datei
+#   app-store    TestFlight / App Store (optional direkt hochladen mit App-Store-Connect-API-Key)
+#
+# Hinweis: Das Repo ist privat – macOS-Minuten zählen bei GitHub 10-fach.
+name: iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      export_method:
+        description: "Export-Methode"
+        type: choice
+        options: [unsigned, development, ad-hoc, app-store]
+        default: unsigned
+      release_tag:
+        description: "Release-Tag (leer = ios-v<version>-<build>)"
+        type: string
+        required: false
+      upload_testflight:
+        description: "Nur app-store: nach TestFlight hochladen (braucht ASC_* Secrets)"
+        type: boolean
+        default: false
+  push:
+    tags: ["ios-v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      # Tag-Push: signiert als ad-hoc, wenn ein Zertifikat hinterlegt ist, sonst unsigniert.
+      METHOD: ${{ github.event.inputs.export_method || (secrets.IOS_CERTIFICATE_P12_BASE64 != '' && 'ad-hoc' || 'unsigned') }}
+      HAS_RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install
+        run: npm install --legacy-peer-deps
+
+      - name: Optional – Einstellungen aus GitHub-Secrets
+        run: echo "VITE_INVITE_URL=${{ secrets.VITE_INVITE_URL }}" > .env.local
+
+      - name: Build web assets
+        run: npm run build:app
+
+      - name: iOS-Projekt anlegen & synchronisieren
+        run: |
+          [ -d ios ] || npx cap add ios
+          npx cap sync ios
+          node scripts/native-permissions.mjs
+
+      - name: Version lesen
+        id: ver
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          BUILD=$(node -p "require('./package.json').androidVersionCode")
+          BUNDLE="${{ secrets.IOS_BUNDLE_ID }}"
+          [ -n "$BUNDLE" ] || BUNDLE=$(node -e "const s=require('fs').readFileSync('capacitor.config.ts','utf8');console.log(/appId:\s*\"([^\"]+)\"/.exec(s)[1])")
+          TAG="${{ github.event.inputs.release_tag }}"
+          [ -n "$TAG" ] || TAG="${GITHUB_REF_NAME}"
+          case "$TAG" in ios-v*) ;; *) TAG="ios-v${VERSION}-${BUILD}" ;; esac
+          {
+            echo "version=$VERSION"; echo "build=$BUILD"; echo "bundle=$BUNDLE"; echo "tag=$TAG"
+            echo "file=Quran-Muallem-${VERSION}-${BUILD}-${METHOD}.ipa"
+          } >> "$GITHUB_OUTPUT"
+          if [ -d ios/App/App.xcworkspace ]; then echo "container=-workspace ios/App/App.xcworkspace" >> "$GITHUB_OUTPUT"
+          else echo "container=-project ios/App/App.xcodeproj" >> "$GITHUB_OUTPUT"; fi
+
+      # ───────────── signiert (development / ad-hoc / app-store) ─────────────
+      - name: Signing einrichten (Zertifikat + Provisioning Profile)
+        id: sign
+        if: env.METHOD != 'unsigned'
+        env:
+          P12_BASE64: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+        run: |
+          if [ -z "$P12_BASE64" ] || [ -z "$PROFILE_BASE64" ]; then
+            echo "::error::Für '$METHOD' fehlen die Secrets IOS_CERTIFICATE_P12_BASE64 / IOS_PROVISIONING_PROFILE_BASE64 (siehe docs/ios-ipa.md). Ohne Apple-Konto: export_method = unsigned."
+            exit 1
+          fi
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          KC_PW=$(openssl rand -hex 16)
+          echo "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          echo "$PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
+          security create-keychain -p "$KC_PW" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KC_PW" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KC_PW" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" > "$RUNNER_TEMP/profile.plist"
+          UUID=$(/usr/libexec/PlistBuddy -c "Print UUID" "$RUNNER_TEMP/profile.plist")
+          NAME=$(/usr/libexec/PlistBuddy -c "Print Name" "$RUNNER_TEMP/profile.plist")
+          PTEAM=$(/usr/libexec/PlistBuddy -c "Print TeamIdentifier:0" "$RUNNER_TEMP/profile.plist")
+          [ -n "$TEAM_ID" ] || TEAM_ID="$PTEAM"
+          for d in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+            mkdir -p "$d"; cp "$RUNNER_TEMP/profile.mobileprovision" "$d/$UUID.mobileprovision"
+          done
+          case "$METHOD" in
+            development) IDENTITY="Apple Development"; XMETHOD="debugging" ;;
+            ad-hoc)      IDENTITY="Apple Distribution"; XMETHOD="release-testing" ;;
+            app-store)   IDENTITY="Apple Distribution"; XMETHOD="app-store-connect" ;;
+          esac
+          {
+            echo "team=$TEAM_ID"; echo "profile=$NAME"; echo "identity=$IDENTITY"; echo "xmethod=$XMETHOD"; echo "keychain=$KEYCHAIN"
+          } >> "$GITHUB_OUTPUT"
+
+          # Nur das App-Target manuell signieren (die Swift-Pakete von Capacitor dürfen kein Profil bekommen).
+          PBX=ios/App/App.xcodeproj/project.pbxproj
+          sed -i '' -e '/CODE_SIGN_STYLE = /d' -e '/DEVELOPMENT_TEAM = /d' -e '/PROVISIONING_PROFILE_SPECIFIER = /d' "$PBX"
+          sed -i '' -E "s/PRODUCT_BUNDLE_IDENTIFIER = [^;]+;/PRODUCT_BUNDLE_IDENTIFIER = ${{ steps.ver.outputs.bundle }}; CODE_SIGN_STYLE = Manual; DEVELOPMENT_TEAM = $TEAM_ID; PROVISIONING_PROFILE_SPECIFIER = \"$NAME\"; \"CODE_SIGN_IDENTITY[sdk=iphoneos*]\" = \"$IDENTITY\";/" "$PBX"
+
+          BUNDLE="${{ steps.ver.outputs.bundle }}"
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>$XMETHOD</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>$IDENTITY</string>
+            <key>provisioningProfiles</key><dict><key>$BUNDLE</key><string>$NAME</string></dict>
+            <key>compileBitcode</key><false/>
+            <key>stripSwiftSymbols</key><true/>
+          </dict></plist>
+          PLIST
+
+      - name: Archiv bauen (signiert)
+        if: env.METHOD != 'unsigned'
+        run: |
+          xcodebuild ${{ steps.ver.outputs.container }} -scheme App -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            MARKETING_VERSION=${{ steps.ver.outputs.version }} CURRENT_PROJECT_VERSION=${{ steps.ver.outputs.build }} \
+            OTHER_CODE_SIGN_FLAGS="--keychain ${{ steps.sign.outputs.keychain }}" \
+            -quiet archive
+
+      - name: IPA exportieren (signiert)
+        if: env.METHOD != 'unsigned'
+        run: |
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export"
+          cp "$RUNNER_TEMP"/export/*.ipa "${{ steps.ver.outputs.file }}"
+
+      # ───────────── unsigniert (AltStore / Sideloadly) ─────────────
+      - name: Archiv bauen & IPA packen (unsigniert)
+        if: env.METHOD == 'unsigned'
+        run: |
+          xcodebuild ${{ steps.ver.outputs.container }} -scheme App -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            MARKETING_VERSION=${{ steps.ver.outputs.version }} CURRENT_PROJECT_VERSION=${{ steps.ver.outputs.build }} \
+            PRODUCT_BUNDLE_IDENTIFIER=${{ steps.ver.outputs.bundle }} \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            -quiet archive
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$RUNNER_TEMP/App.xcarchive/Products/Applications/App.app" "$RUNNER_TEMP/Payload/"
+          (cd "$RUNNER_TEMP" && zip -qry "$GITHUB_WORKSPACE/${{ steps.ver.outputs.file }}" Payload)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quran-muallem-ipa-${{ steps.ver.outputs.version }}-${{ steps.ver.outputs.build }}-${{ env.METHOD }}
+          path: ${{ steps.ver.outputs.file }}
+
+      - name: Als GitHub-Release bereitstellen
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: "Quran Muallem ${{ steps.ver.outputs.version }} (${{ steps.ver.outputs.build }}) – iOS ${{ env.METHOD }}"
+          prerelease: true
+          body: |
+            iOS-Build ${{ steps.ver.outputs.version }} (Build ${{ steps.ver.outputs.build }}), Export: **${{ env.METHOD }}**.
+            Installation: siehe docs/ios-ipa.md.
+          files: ${{ steps.ver.outputs.file }}
+
+      - name: Zusätzlich in Quran-Muallem1 (wenn RELEASES_TOKEN gesetzt)
+        if: env.HAS_RELEASES_TOKEN == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          gh release view "$TAG" -R Quran-Muallem/Quran-Muallem1 >/dev/null 2>&1 || gh release create "$TAG" -R Quran-Muallem/Quran-Muallem1 --prerelease --title "$TAG" --notes "Quran Muallem ${{ steps.ver.outputs.version }} – iOS ${{ env.METHOD }}"
+          gh release upload "$TAG" "${{ steps.ver.outputs.file }}" -R Quran-Muallem/Quran-Muallem1 --clobber
+
+      - name: Optional – nach TestFlight hochladen
+        if: env.METHOD == 'app-store' && github.event.inputs.upload_testflight == 'true'
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: |
+          if [ -z "$ASC_KEY_ID" ] || [ -z "$ASC_ISSUER_ID" ] || [ -z "$ASC_KEY_P8_BASE64" ]; then echo "::error::ASC_KEY_ID / ASC_ISSUER_ID / ASC_KEY_P8_BASE64 fehlen"; exit 1; fi
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          echo "$ASC_KEY_P8_BASE64" | base64 --decode > "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          xcrun altool --upload-app --type ios --file "${{ steps.ver.outputs.file }}" --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+
+      - name: Aufräumen (Schlüsselbund)
+        if: always() && steps.sign.outputs.keychain != ''
+        run: security delete-keychain "${{ steps.sign.outputs.keychain }}" || true

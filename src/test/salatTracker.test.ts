@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fs from "fs";
-import { SalatPrayerTracker, findPhrase, promptSpan, continuationToken, salatVerse, trailingErrors, type SalatEvent } from "@/lib/SalatPrayerTracker";
+import { SalatPrayerTracker, findPhrase, verseSpan, continuationToken, salatVerse, trailingErrors, type SalatEvent } from "@/lib/SalatPrayerTracker";
 import type { LiveMatch, LiveStatus } from "@/lib/quranMatcher";
 
 const lex = JSON.parse(fs.readFileSync("public/models/quran_phonemes.json", "utf8")).surahs as string[][][];
@@ -9,7 +9,7 @@ const fatiha = () => Array.from({ length: 7 }, (_, i) => ph(1, i + 1)).join("");
 const state = (ev: SalatEvent[]) => ev.find((e) => e.type === "state");
 const rebase = (ev: SalatEvent[]) => ev.find((e): e is Extract<SalatEvent, { type: "rebase" }> => e.type === "rebase")?.pos;
 const match = (statuses: LiveStatus[], cursor: number, done = false): LiveMatch => ({
-  statuses, cursor, done, counts: { correct: 0, warning: 0, error: 0, extra: 0 }, recited: statuses.filter((s) => s === "CORRECT").length, total: statuses.length, accuracy: 100, heard: [],
+  statuses, cursor, done, counts: { correct: 0, warning: 0, error: 0, extra: 0 }, recited: statuses.filter((s) => s === "CORRECT").length, total: statuses.length, accuracy: 100, heard: statuses.map((s) => (s === "PENDING" ? null : "x")),
 });
 
 describe("Salat Mode phrases", () => {
@@ -35,9 +35,9 @@ describe("SalatPrayerTracker", () => {
   it("runs a whole rakʿah: Fātiḥah → surah → takbīr → next rakʿah", () => {
     const t = new SalatPrayerTracker();
     expect(state(t.start(0))).toMatchObject({ state: "RECITING_FATIHA", rakah: 1 });
-    // Part of al-Fātiḥah: nothing happens, and no prompt ever.
+    // Part of al-Fātiḥah: no phase change; not a word recited yet → no prompt.
     expect(t.onTranscript("phonemes", ph(1, 1) + ph(1, 2), 1000)).toEqual([]);
-    expect(t.tick({ now: 60_000, match: match(["PENDING"], 0) })).toEqual([]);
+    expect(t.tick({ now: 60_000, match: match(["PENDING"], 0), tokensPerVerse: [1] })).toEqual([]);
     // «ولا الضالين» heard, but the transcript ends there: wait for a quiet moment …
     expect(t.onTranscript("phonemes", fatiha() + "ءَاامِۦۦۦۦن", 30_000)).toEqual([]);
     expect(t.tick({ now: 30_500 })).toEqual([]);
@@ -52,17 +52,21 @@ describe("SalatPrayerTracker", () => {
     // 4 words recited, then silence.
     const st: LiveStatus[] = ["CORRECT", "CORRECT", "CORRECT", "CORRECT", "PENDING", "PENDING"];
     t.onTranscript("phonemes", ph(112, 1), 51_000);
-    expect(t.tick({ now: 51_000, match: match(st, 4), voiced: 1 })).toEqual([]);
-    expect(t.tick({ now: 53_000, match: match(st, 4), voiced: 0 })).toEqual([]);
-    expect(t.tick({ now: 54_600, match: match(st, 4), voiced: 0 })).toEqual([{ type: "prompt", token: 4, reason: "stall", mode: "words" }]);
-    // Not again at once …
-    expect(t.tick({ now: 58_000, match: match(st, 4), voiced: 0 })).toEqual([]);
-    // … but voice right now blocks a prompt.
-    expect(t.tick({ now: 80_000, match: match(st, 4), voiced: 1.2 })).toEqual([]);
+    const tv = [4, 2]; // 112:1 (4 tokens), 112:2 (2 tokens)
+    expect(t.tick({ now: 51_000, match: match(st, 4), voiced: 1, tokensPerVerse: tv })).toEqual([]);
+    expect(t.tick({ now: 51_800, match: match(st, 4), voiced: 0, tokensPerVerse: tv })).toEqual([]);
+    // v58: 1 s at a verse end → the Sheikh recites the NEXT verse.
+    expect(t.tick({ now: 52_050, match: match(st, 4), voiced: 0, tokensPerVerse: tv })).toEqual([{ type: "prompt", verse: 1, reason: "stallNextAyah" }]);
+    // Not again until the view's `retry` and the reader's next attempt …
+    expect(t.tick({ now: 58_000, match: match(st, 4), voiced: 0, tokensPerVerse: tv })).toEqual([]);
+    t.retry(58_500);
+    expect(t.tick({ now: 70_000, match: match(st, 4), voiced: 0, tokensPerVerse: tv })).toEqual([]);
+    // … and voice right now blocks a prompt.
+    expect(t.tick({ now: 80_000, match: match(st, 4), voiced: 1.2, tokensPerVerse: tv })).toEqual([]);
     // Takbīr: muted.
     const tk = t.onTranscript("phonemes", ph(112, 1) + "ءَللَااهُءَكبَر", 81_000, { tokens: ["قُلْ", "هُوَ", "ٱللَّهُ", "أَحَدٌ"], cursor: 4 });
     expect(state(tk)).toMatchObject({ state: "IN_RUKU_OR_SUJUD" });
-    expect(t.tick({ now: 200_000, match: match(st, 4), voiced: 0 })).toEqual([]);
+    expect(t.tick({ now: 200_000, match: match(st, 4), voiced: 0, tokensPerVerse: tv })).toEqual([]);
     // Next rakʿah begins with the basmala.
     const next = t.onTranscript("phonemes", "سُبحَاانَرَببِيَلعَظِۦۦۦۦم" + ph(1, 1), 220_000);
     expect(state(next)).toMatchObject({ state: "RECITING_FATIHA", rakah: 2 });
@@ -79,21 +83,21 @@ describe("SalatPrayerTracker", () => {
     expect(t.state).toBe("ACTIVE_SURAH_TRACKING");
   });
 
-  it("prompts the opening words after a slip into another verse and a 2 s pause", () => {
-    const t = new SalatPrayerTracker({ silenceMs: 5000 });
+  it("recites the expected verse after a slip into another verse and a 1 s pause", () => {
+    const t = new SalatPrayerTracker();
     t.start(0); t.onTranscript("phonemes", fatiha(), 1000); t.tick({ now: 2000 }); t.onLocated({ surah: 2, ayah: 1 }, 1000);
     const st: LiveStatus[] = ["CORRECT", "CORRECT", "ERROR", "ERROR", "PENDING"];
     t.onTranscript("phonemes", "x", 2000);
-    expect(t.tick({ now: 2000, match: match(st, 4), voiced: 1 })).toEqual([]);
-    expect(t.tick({ now: 4100, match: match(st, 4), voiced: 0 })).toEqual([{ type: "prompt", token: 2, reason: "mistake", mode: "words" }]);
-    expect(t.tick({ now: 4500, match: match(st, 4), voiced: 0 })).toEqual([]);
+    expect(t.tick({ now: 2000, match: match(st, 4), voiced: 1, tokensPerVerse: [5] })).toEqual([]);
+    expect(t.tick({ now: 3100, match: match(st, 4), voiced: 0, tokensPerVerse: [5] })).toEqual([{ type: "prompt", verse: 0, reason: "wrongWords" }]);
+    expect(t.tick({ now: 4500, match: match(st, 4), voiced: 0, tokensPerVerse: [5] })).toEqual([]);
   });
 
   it("never prompts at the end of the surah", () => {
     const t = new SalatPrayerTracker();
     t.start(0); t.onTranscript("phonemes", fatiha(), 1000); t.tick({ now: 2000 }); t.onLocated({ surah: 112, ayah: 1 }, 1000);
-    t.tick({ now: 1500, match: match(["CORRECT"], 0), voiced: 1 });
-    expect(t.tick({ now: 60_000, match: match(["CORRECT"], 1, true), voiced: 0 })).toEqual([]);
+    t.tick({ now: 1500, match: match(["CORRECT"], 0), voiced: 1, tokensPerVerse: [1] });
+    expect(t.tick({ now: 60_000, match: match(["CORRECT"], 1, true), voiced: 0, tokensPerVerse: [1] })).toEqual([]);
   });
 
   it("falls back when «ولا الضالين» was not heard: the next surah located ends the Fātiḥah", () => {
@@ -103,16 +107,11 @@ describe("SalatPrayerTracker", () => {
     expect(t.fatihaPassed(6000, 0)).toEqual([]);
   });
 
-  it("builds prompts of 2–3 words or the whole verse", () => {
+  it("always prompts a whole verse (v58)", () => {
     const v = [salatVerse(112, 1, ["قُلْ", "هُوَ", "ٱللَّهُ", "أَحَدٌ"]), salatVerse(112, 2, ["ٱللَّهُ", "ٱلصَّمَدُ"])];
-    expect(promptSpan(v, 1, "words", "stall")).toMatchObject({ ayah: 1, fromWord: 2, toWord: 4, text: "هُوَ ٱللَّهُ أَحَدٌ" });
-    expect(promptSpan(v, 4, "words", "stall")).toMatchObject({ ayah: 2, fromWord: 1, toWord: 2 });
-    expect(promptSpan(v, 3, "words", "mistake")).toMatchObject({ ayah: 1, fromWord: 1, toWord: 3 });
-    expect(promptSpan(v, 4, "ayah", "stall")).toMatchObject({ ayah: 2, fromWord: 1, toWord: 2 });
-    // v49: part of the verse already recited → the rest of it, never the word just said
-    expect(promptSpan(v, 5, "ayah", "stall")).toMatchObject({ ayah: 2, fromWord: 2, toWord: 2 });
-    expect(promptSpan(v, 2, "ayah", "mistake")).toMatchObject({ ayah: 1, fromWord: 1, toWord: 4 });
-    expect(promptSpan(v, 9, "words", "stall")).toBeNull();
+    expect(verseSpan(v, 0)).toMatchObject({ ayah: 1, fromWord: 1, toWord: 4, text: "قُلْ هُوَ ٱللَّهُ أَحَدٌ" });
+    expect(verseSpan(v, 1)).toMatchObject({ ayah: 2, fromWord: 1, toWord: 2 });
+    expect(verseSpan(v, 2)).toBeNull();
     expect(trailingErrors(["CORRECT", "ERROR", "ERROR", "PENDING"], 3)).toBe(2);
   });
 
@@ -142,10 +141,10 @@ describe("SalatPrayerTracker", () => {
     t.start(0); t.onTranscript("phonemes", fatiha(), 1000); t.tick({ now: 2000 }); t.onLocated({ surah: 112, ayah: 1 }, 2000);
     const st: LiveStatus[] = ["CORRECT", "CORRECT", "PENDING", "PENDING"];
     t.onTranscript("phonemes", "قُلهُوَ", 3000);
-    t.tick({ now: 3000, match: match(st, 2), voiced: 1 });
+    t.tick({ now: 3000, match: match(st, 2), voiced: 1, tokensPerVerse: [4] });
     t.onTranscript("phonemes", "قُلهُوَءَللَاا", 6000); // heard, cursor did not move
-    expect(t.tick({ now: 6100, match: match(st, 2), voiced: 0 })).toEqual([]);
-    expect(t.tick({ now: 20_000, match: match(st, 2), voiced: 0 })).toEqual([]);
+    expect(t.tick({ now: 6100, match: match(st, 2), voiced: 0, tokensPerVerse: [4] })).toEqual([]);
+    expect(t.tick({ now: 20_000, match: match(st, 2), voiced: 0, tokensPerVerse: [4] })).toEqual([]);
   });
 });
 
@@ -184,7 +183,7 @@ describe("SalatPrayerTracker × motion sensors (v43)", () => {
     t.onLocated({ surah: 112, ayah: 1 }, 2000);
     const st: LiveStatus[] = ["CORRECT", "CORRECT", "PENDING"];
     t.onTranscript("phonemes", "قُلهُوَ", 3000);
-    t.tick({ now: 3000, match: match(st, 2), voiced: 1 });
-    expect(t.tick({ now: 30_000, match: match(st, 2), voiced: 0 })).toEqual([]);
+    t.tick({ now: 3000, match: match(st, 2), voiced: 1, tokensPerVerse: [3] });
+    expect(t.tick({ now: 30_000, match: match(st, 2), voiced: 0, tokensPerVerse: [3] })).toEqual([]);
   });
 });

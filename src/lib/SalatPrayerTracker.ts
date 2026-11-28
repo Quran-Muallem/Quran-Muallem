@@ -7,12 +7,11 @@
  *         ▲                                                                                                        │
  *         └───────────────────────────── «بسم الله الرحمن الرحيم» / «الحمد لله رب العالمين» ─────────────────────┘
  *
- *  - RECITING_FATIHA: passive. Never a prompt, also not in the pause after «آمين» while the next surah is chosen.
+ *  - RECITING_FATIHA: al-Fātiḥah is judged for MEMORISATION (v58, `hifdhCorrection.ts`): a forgotten word, a
+ *    skipped verse or a stall ≥ `silenceMs` (default 1 s) → the Sheikh recites the whole verse (or the next
+ *    one), then listening starts again from that verse. Never a prompt in the pause after «آمين».
  *  - ACTIVE_SURAH_TRACKING: the view locates the recited passage anywhere in the Quran (`onLocated`) and
- *    judges it word by word. Only once at least one word of it was recited, a silence ≥ `silenceMs` (no
- *    takbīr, not at the surah end) asks for a prompt: the next 2–3 words (or the whole verse). A run of
- *    wrong words (e.g. a similar verse, mutashābihāt) followed by a 2-second pause asks for the opening words
- *    of the expected verse.
+ *    judges it the same way (no takbīr, not at the surah end).
  *  - IN_RUKU_OR_SUJUD: every prompt is muted until the next rakʿah opens with the basmala / al-Fātiḥah.
  *
  * Pure logic (no React, no audio): the view feeds transcripts, matches and the clock, and acts on the returned
@@ -20,17 +19,15 @@
  * `useRecitation().rebaseBy`. Every event that says `rebase` means: judge only what comes after that position.
  */
 import { transcriptCore, type LocatorKind } from "@/lib/ayahLocator";
-import type { LiveMatch, LiveStatus } from "@/lib/quranMatcher";
+import type { LiveMatch } from "@/lib/quranMatcher";
+import { HIFDH_PAUSE_MS, HifdhCorrector, verseLayout, type HifdhReason } from "@/lib/hifdhCorrection";
+
+export { continuationToken, trailingWrong as trailingErrors } from "@/lib/hifdhCorrection";
 
 export type SalatState = "IDLE" | "RECITING_FATIHA" | "ACTIVE_SURAH_TRACKING" | "IN_RUKU_OR_SUJUD";
-export type PromptMode = "words" | "ayah";
-export type SalatConfig = { silenceMs: number; promptMode: PromptMode };
-export const DEFAULT_SALAT_CONFIG: SalatConfig = { silenceMs: 3500, promptMode: "words" };
-export const SILENCE_RANGE_MS = [2000, 6000] as const;
-/** Pause after a run of wrong words before the correct opening is prompted. */
-export const MISTAKE_PAUSE_MS = 2000;
-/** Wrong words in a row that count as having slipped into another verse. */
-export const MISTAKE_RUN = 2;
+export type SalatConfig = { silenceMs: number };
+export const DEFAULT_SALAT_CONFIG: SalatConfig = { silenceMs: HIFDH_PAUSE_MS };
+export { HIFDH_PAUSE_RANGE_MS as SILENCE_RANGE_MS } from "@/lib/hifdhCorrection";
 
 export type PhraseId = "fatihaEnd" | "ameen" | "takbir" | "samiAllah" | "tasbihRuku" | "tasbihSujud" | "tahiyyat" | "basmala" | "hamdala";
 /** Spoken phrases, per engine: Zipformer phonemes (as in quran_phonemes.json) and plain Arabic text. */
@@ -109,8 +106,8 @@ export type SalatEvent =
   | { type: "state"; state: SalatState; rakah: number }
   /** Judge from this raw position of the current transcript on (and forget earlier word colours). */
   | { type: "rebase"; pos: number }
-  /** Prompt words: from flat target token `token`, `reason` stall or mistake. */
-  | { type: "prompt"; token: number; reason: "stall" | "mistake"; mode: PromptMode };
+  /** The Sheikh recites verse `verse` (index into the current targets) in full; then `retry`. */
+  | { type: "prompt"; verse: number; reason: HifdhReason };
 
 export type Located = { surah: number; ayah: number };
 
@@ -118,8 +115,10 @@ export type TickInput = {
   now: number;
   /** Seconds of voice heard in the last `silenceMs` (VAD); undefined when unknown. */
   voiced?: number;
-  /** Latest match against the current targets (ACTIVE_SURAH_TRACKING only). */
+  /** Latest match against the current targets (al-Fātiḥah or the located passage). */
   match?: LiveMatch | null;
+  /** Flat matcher tokens per verse of the current targets. */
+  tokensPerVerse?: readonly number[];
   /** Flat target tokens (to tell a recited «أكبر» from a takbīr). */
   tokens?: readonly string[];
   /** A prompt is playing (no new prompt, no silence counting). */
@@ -136,19 +135,25 @@ export class SalatPrayerTracker {
   private scanFrom = 0;
   private lastLen = 0;
   private lastSpeechAt = 0;
-  private lastCursor = -1;
-  private progressAt = 0;
-  private recitedSinceLocate = false;
-  private promptsAtCursor = 0;
-  private lastPromptAt = 0;
-  private mistakePromptedAt = -1;
+  private hifdh: HifdhCorrector;
+  /** A prompt was asked for and the view has not called `retry` yet. */
+  private awaiting = false;
   private pendingFatiha: { pos: number; at: number } | null = null;
-  /** v43: no locating, no prompts (al-Fātiḥah only, e.g. the 3rd / 4th rakʿah of a fard prayer). */
+  /** v43: no locating after al-Fātiḥah (Fātiḥah-only rakʿah, e.g. the 3rd / 4th of a fard prayer); v58: al-Fātiḥah itself is still helped. */
   passive = false;
 
-  constructor(config: Partial<SalatConfig> = {}) { this.config = { ...DEFAULT_SALAT_CONFIG, ...config }; }
+  constructor(config: Partial<SalatConfig> = {}) {
+    this.config = { ...DEFAULT_SALAT_CONFIG, ...config };
+    this.hifdh = new HifdhCorrector(this.config.silenceMs);
+  }
 
-  setConfig(c: Partial<SalatConfig>) { this.config = { ...this.config, ...c }; }
+  setConfig(c: Partial<SalatConfig>) { this.config = { ...this.config, ...c }; this.hifdh.pauseMs = this.config.silenceMs; }
+
+  /**
+   * v58: the Sheikh finished (or could not play) the prompted verse; the view judges again from that verse
+   * with a fresh transcript. Listening goes on at once; the same mistake brings the Sheikh again.
+   */
+  retry(now: number) { this.awaiting = false; this.hifdh.prompted(now); this.hifdh.reset(now); }
 
   start(now: number): SalatEvent[] {
     this.rakah = 1;
@@ -161,7 +166,7 @@ export class SalatPrayerTracker {
   }
 
   /** A new recording began (e.g. after the size limit): positions start from 0 again, the phase stays. */
-  restartTranscript(now: number) { this.scanFrom = 0; this.lastLen = 0; this.lastSpeechAt = now; this.lastCursor = -1; this.progressAt = now; }
+  restartTranscript(now: number) { this.scanFrom = 0; this.lastLen = 0; this.lastSpeechAt = now; this.hifdh.reset(now); }
 
   /** Manual takbīr (the user taps the screen): same as hearing «الله أكبر». */
   manualTakbir(now: number, pos: number): SalatEvent[] {
@@ -172,11 +177,8 @@ export class SalatPrayerTracker {
   private enter(state: SalatState, now: number): SalatEvent[] {
     this.state = state;
     this.located = null;
-    this.recitedSinceLocate = false;
-    this.lastCursor = -1;
-    this.promptsAtCursor = 0;
-    this.mistakePromptedAt = -1;
-    this.progressAt = now;
+    this.awaiting = false;
+    this.hifdh.reset(now);
     this.lastSpeechAt = now;
     this.scanFrom = 0;
     this.lastLen = 0;
@@ -190,7 +192,7 @@ export class SalatPrayerTracker {
    */
   onTranscript(kind: LocatorKind, transcript: string, now: number, opts: { tokens?: readonly string[]; cursor?: number } = {}): SalatEvent[] {
     if (this.state === "IDLE") return [];
-    if (transcript.length !== this.lastLen) { if (transcript.length > this.lastLen) this.lastSpeechAt = now; this.lastLen = transcript.length; }
+    if (transcript.length !== this.lastLen) { if (transcript.length > this.lastLen) { this.lastSpeechAt = now; this.hifdh.heard(now); } this.lastLen = transcript.length; }
     const from = this.scanFrom;
 
     // Takbīr / tasmīʿ: always first — the instant it is heard, everything is muted.
@@ -267,14 +269,11 @@ export class SalatPrayerTracker {
   onLocated(at: Located, now: number) {
     if (this.state !== "ACTIVE_SURAH_TRACKING") return;
     this.located = at;
-    this.recitedSinceLocate = false;
-    this.lastCursor = -1;
-    this.promptsAtCursor = 0;
-    this.mistakePromptedAt = -1;
-    this.progressAt = now;
+    this.awaiting = false;
+    this.hifdh.reset(now);
   }
 
-  /** Clock / match update: returns a prompt when one is due. */
+  /** Clock / match update: returns a prompt when one is due (al-Fātiḥah and the located passage). */
   tick(input: TickInput): SalatEvent[] {
     const { now, match, voiced, prompting } = input;
     if (this.state === "RECITING_FATIHA" && this.pendingFatiha && now - Math.max(this.pendingFatiha.at, this.lastSpeechAt) >= 900) {
@@ -282,44 +281,23 @@ export class SalatPrayerTracker {
       this.pendingFatiha = null;
       return this.fatihaDone(now, pos);
     }
-    if (this.passive) return []; // v43: Fātiḥah-only rakʿah (3rd / 4th of a fard prayer)
-    if (this.state !== "ACTIVE_SURAH_TRACKING" || !this.located || !match) return [];
-    if (match.cursor !== this.lastCursor) {
-      if (this.lastCursor >= 0 && match.cursor > this.lastCursor) this.recitedSinceLocate = true;
-      if (match.recited > 0) this.recitedSinceLocate = true;
-      this.lastCursor = match.cursor;
-      this.progressAt = now;
-      this.promptsAtCursor = 0;
-    }
-    if (prompting) { this.lastSpeechAt = now; return []; }
-    if (!this.recitedSinceLocate || match.done) return [];
-    const quietFor = now - Math.max(this.lastSpeechAt, this.progressAt, this.lastPromptAt);
-    const quiet = voiced == null || voiced < 0.35;
-
-    // Slipped into another verse: a run of wrong words just before the cursor, then a 2-second pause.
-    const run = trailingErrors(match.statuses, match.cursor);
-    if (run >= MISTAKE_RUN && quiet && quietFor >= MISTAKE_PAUSE_MS && this.mistakePromptedAt !== match.cursor) {
-      this.mistakePromptedAt = match.cursor;
-      this.lastPromptAt = now;
-      return [{ type: "prompt", token: match.cursor - run, reason: "mistake", mode: this.config.promptMode }];
-    }
-
-    // Stalled: silence ≥ threshold, and the last thing heard was recited text (moved the cursor) — sounds
-    // that matched nothing (perhaps a quiet takbīr) never lead to a prompt. Again for the same place only
-    // after the reader tried once more.
-    const lastWasRecitation = this.progressAt >= this.lastSpeechAt - 1500;
-    const triedAgain = this.promptsAtCursor === 0 || this.lastSpeechAt > this.lastPromptAt;
-    if (quiet && quietFor >= this.config.silenceMs && lastWasRecitation && triedAgain && this.promptsAtCursor < 2) {
-      this.promptsAtCursor++;
-      this.lastPromptAt = now;
-      return [{ type: "prompt", token: continuationToken(match), reason: "stall", mode: this.config.promptMode }];
-    }
-    return [];
+    const judging = this.state === "RECITING_FATIHA" || (this.state === "ACTIVE_SURAH_TRACKING" && this.located != null);
+    // Fātiḥah-only rakʿah: nothing is judged after al-Fātiḥah.
+    if (this.passive && this.state === "ACTIVE_SURAH_TRACKING") return [];
+    if (!judging || !match || !input.tokensPerVerse?.length) return [];
+    if (prompting || this.awaiting) { this.hifdh.prompted(now); return []; }
+    // «ولا الضالين» heard, its last sounds still on their way: no prompt in that moment.
+    if (this.pendingFatiha) return [];
+    const p = this.hifdh.tick({ now, match, layout: verseLayout(input.tokensPerVerse), voiced });
+    if (!p) return [];
+    this.awaiting = true;
+    this.hifdh.prompted(now);
+    return [{ type: "prompt", verse: p.verse, reason: p.reason }];
   }
 
   /* ───── v43: the motion sensors (SalatMotionTracker) ───── */
 
-  /** Prompting off / on for this rakʿah. */
+  /** Fātiḥah-only rakʿah (3rd / 4th of a fard prayer): no surah is located after al-Fātiḥah. */
   setPassive(passive: boolean) { this.passive = passive; }
 
   /** The sensors count the rakʿāt: their number wins over the one counted from speech. */
@@ -352,16 +330,6 @@ export class SalatPrayerTracker {
   }
 }
 
-/** Wrong words in a row right before `cursor` (judged words only). */
-export function trailingErrors(statuses: readonly LiveStatus[], cursor: number): number {
-  let n = 0;
-  for (let i = Math.min(cursor, statuses.length) - 1; i >= 0; i--) {
-    if (statuses[i] === "ERROR") n++;
-    else break;
-  }
-  return n;
-}
-
 export type SalatVerse = { surah: number; ayah: number; words: readonly string[]; /** Word number (1-based) of each flat token. */ tokenWord: readonly number[] };
 
 /** Flat matcher tokens of a verse (`words.join(" ").split(" ")`, like the matchers) with their word numbers. */
@@ -371,37 +339,8 @@ export function salatVerse(surah: number, ayah: number, words: readonly string[]
   return { surah, ayah, words, tokenWord };
 }
 
-/**
- * v49: the first word NOT yet recited. Normally the matcher's cursor; but when the reciter paused on a word
- * that was mostly heard (a stop drops its last vowel, so it is not "complete"), that word was said and the
- * prompt must start after it — never repeat the word the reciter just said.
- */
-export function continuationToken(match: Pick<LiveMatch, "cursor" | "inProgress" | "statuses">): number {
-  const ip = match.inProgress;
-  if (ip && ip.token === match.cursor && ip.coverage >= 0.5) return Math.min(match.statuses.length, match.cursor + 1);
-  return match.cursor;
-}
-
-/**
- * Words to prompt for flat token `token` of `verses`. Words mode: the next 2–3 words of that verse (3, or
- * what is left of it); ayah mode: the whole verse. Mistake prompts start at the verse's first word.
- */
-export function promptSpan(verses: readonly SalatVerse[], token: number, mode: PromptMode, reason: "stall" | "mistake"):
-  { surah: number; ayah: number; fromWord: number; toWord: number; text: string } | null {
-  let t = Math.max(0, token);
-  for (const v of verses) {
-    if (t < v.tokenWord.length) {
-      const n = v.words.length;
-      // Ayah mode: the whole verse — or, if part of it was already recited, the rest of it (v49).
-      if (mode === "ayah") {
-        const from = reason === "mistake" ? 1 : v.tokenWord[t]!;
-        return { surah: v.surah, ayah: v.ayah, fromWord: from, toWord: n, text: v.words.slice(from - 1).join(" ") };
-      }
-      const from = reason === "mistake" ? 1 : v.tokenWord[t]!;
-      const to = Math.min(n, from + 2);
-      return { surah: v.surah, ayah: v.ayah, fromWord: from, toWord: to, text: v.words.slice(from - 1, to).join(" ") };
-    }
-    t -= v.tokenWord.length;
-  }
-  return null;
+/** v58: the Sheikh always recites a whole verse in the Hifdh modes. */
+export function verseSpan(verses: readonly SalatVerse[], verse: number): { surah: number; ayah: number; fromWord: number; toWord: number; text: string } | null {
+  const v = verses[verse];
+  return v ? { surah: v.surah, ayah: v.ayah, fromWord: 1, toWord: v.words.length, text: v.words.join(" ") } : null;
 }

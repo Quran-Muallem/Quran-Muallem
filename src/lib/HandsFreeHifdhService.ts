@@ -7,21 +7,22 @@
  *
  *  - The noise gate is the verse locator itself (`ayahLocator`: ≥ 26 core characters ≈ 3–4 words, ≥ 85 %
  *    similarity, unique place): street / car noise and conversation never lock on.
- *  - ACTIVE: word-by-word tracking; a silence ≥ the delay (default 3.5 s) after recited words → the Sheikh
- *    plays the next 2–3 words (or the whole verse) — «يفتح عليك»; a run of wrong words (a similar verse,
- *    mutashābihāt) + a 2 s pause → the correct continuation (the opening of the expected verse).
+ *  - ACTIVE (v58, `hifdhCorrection.ts`): memorisation, not tilāwah detail. A forgotten word, a skipped verse,
+ *    a run of wrong words (mutashābihāt) or a stall ≥ the delay (default 1 s) → the Sheikh recites the whole
+ *    verse (or, at a verse end, the next one); then listening starts again from that verse — as often as
+ *    needed.
  *  - After the idle time without any voice → back to IDLE_LISTENING; what was recited goes to the log.
  *
- * Pure logic (no React, no audio); prompt rules shared with the Salat Mode (`trailingErrors`, `promptSpan`).
+ * Pure logic (no React, no audio); the correction rules are shared with the Salat companion.
  * The view (HandsFreeHifdhView) feeds matches, voice activity and the clock and acts on the events.
  */
-import { MISTAKE_PAUSE_MS, MISTAKE_RUN, continuationToken, trailingErrors, type PromptMode } from "@/lib/SalatPrayerTracker";
+import { HIFDH_PAUSE_MS, HifdhCorrector, verseLayout, type HifdhReason } from "@/lib/hifdhCorrection";
 import type { LiveMatch } from "@/lib/quranMatcher";
 import { backgroundAudio } from "@/lib/audioPlayback";
 
 export type HandsFreeState = "OFF" | "IDLE_LISTENING" | "ACTIVE_MEMORIZATION";
-export type HandsFreeConfig = { silenceMs: number; promptMode: PromptMode; idleMs: number };
-export const DEFAULT_HANDSFREE: HandsFreeConfig = { silenceMs: 3500, promptMode: "words", idleMs: 15_000 };
+export type HandsFreeConfig = { silenceMs: number; idleMs: number };
+export const DEFAULT_HANDSFREE: HandsFreeConfig = { silenceMs: HIFDH_PAUSE_MS, idleMs: 15_000 };
 export const IDLE_OPTIONS_MS = [15_000, 30_000] as const;
 
 export type HandsFreeLogEntry = { at: number; surah: number; fromAyah: number; toAyah: number; words: number; prompts: number };
@@ -30,7 +31,8 @@ export type HandsFreeEvent =
   | { type: "state"; state: HandsFreeState }
   /** Locked onto a surah (soft chime + haptic). */
   | { type: "locked"; surah: number; ayah: number }
-  | { type: "prompt"; token: number; reason: "stall" | "mistake"; mode: PromptMode }
+  /** The Sheikh recites verse `verse` (index into the window) in full; then the view calls `retry`. */
+  | { type: "prompt"; verse: number; reason: HifdhReason }
   /** Back to listening: the recited verses for the log (null when nothing was recited). */
   | { type: "idle"; entry: HandsFreeLogEntry | null };
 
@@ -38,19 +40,19 @@ export class HandsFreeTracker {
   state: HandsFreeState = "OFF";
   config: HandsFreeConfig;
   located: { surah: number; ayah: number } | null = null;
+  private hifdh: HifdhCorrector;
   private lastSpeechAt = 0;
-  private progressAt = 0;
-  private lastPromptAt = 0;
+  private awaiting = false;
   private lastCursor = -1;
-  private promptsAtCursor = 0;
-  private mistakePromptedAt = -1;
-  private recited = false;
   private prompts = 0;
   private maxAyah = 0;
   private words = 0;
 
-  constructor(config: Partial<HandsFreeConfig> = {}) { this.config = { ...DEFAULT_HANDSFREE, ...config }; }
-  setConfig(c: Partial<HandsFreeConfig>) { this.config = { ...this.config, ...c }; }
+  constructor(config: Partial<HandsFreeConfig> = {}) {
+    this.config = { ...DEFAULT_HANDSFREE, ...config };
+    this.hifdh = new HifdhCorrector(this.config.silenceMs);
+  }
+  setConfig(c: Partial<HandsFreeConfig>) { this.config = { ...this.config, ...c }; this.hifdh.pauseMs = this.config.silenceMs; }
 
   start(now: number): HandsFreeEvent[] { return this.enterIdle(now); }
   stop(now: number): HandsFreeEvent[] {
@@ -61,14 +63,17 @@ export class HandsFreeTracker {
 
   private enterIdle(now: number): HandsFreeEvent[] {
     this.state = "IDLE_LISTENING"; this.located = null;
-    this.lastSpeechAt = now; this.progressAt = now; this.lastPromptAt = 0;
-    this.lastCursor = -1; this.promptsAtCursor = 0; this.mistakePromptedAt = -1;
-    this.recited = false; this.prompts = 0; this.maxAyah = 0; this.words = 0;
+    this.lastSpeechAt = now; this.awaiting = false; this.lastCursor = -1;
+    this.hifdh.reset(now);
+    this.prompts = 0; this.maxAyah = 0; this.words = 0;
     return [{ type: "state", state: "IDLE_LISTENING" }];
   }
 
   /** The transcript grew (voice heard). */
-  heard(now: number) { this.lastSpeechAt = now; }
+  heard(now: number) { this.lastSpeechAt = now; this.hifdh.heard(now); }
+
+  /** v58: the Sheikh finished the prompted verse; the view judges again from it. Listening goes on at once. */
+  retry(now: number) { this.awaiting = false; this.lastCursor = -1; this.hifdh.prompted(now); this.hifdh.reset(now); }
 
   /** The locator found a verse (3–4 words, ≥ 85 %): lock on (from idle) or follow a jump. */
   onLocated(at: { surah: number; ayah: number }, now: number): HandsFreeEvent[] {
@@ -84,61 +89,52 @@ export class HandsFreeTracker {
     this.state = "ACTIVE_MEMORIZATION";
     this.located = at;
     if (first) this.maxAyah = at.ayah;
-    this.lastCursor = -1; this.promptsAtCursor = 0; this.mistakePromptedAt = -1; this.progressAt = now; this.lastSpeechAt = now;
+    this.awaiting = false; this.lastCursor = -1; this.lastSpeechAt = now;
+    this.hifdh.reset(now);
     return first ? [{ type: "state", state: "ACTIVE_MEMORIZATION" }, { type: "locked", ...at }] : [];
   }
 
   /**
    * Clock / match update. `ayahOfToken(i)` maps a flat target token to its verse number (for the log);
-   * `voiced`: seconds of voice in the last `silenceMs` (VAD).
+   * `voiced`: seconds of voice in the last `silenceMs` (VAD); `tokensPerVerse`: the window's verses.
    */
-  tick(o: { now: number; match?: LiveMatch | null; voiced?: number; prompting?: boolean; ayahOfToken?: (token: number) => number | null }): HandsFreeEvent[] {
+  tick(o: { now: number; match?: LiveMatch | null; voiced?: number; prompting?: boolean; ayahOfToken?: (token: number) => number | null; tokensPerVerse?: readonly number[] }): HandsFreeEvent[] {
     const { now, match, voiced, prompting } = o;
     if (this.state !== "ACTIVE_MEMORIZATION") return [];
-    if (prompting) { this.lastSpeechAt = now; return []; }
+    if (prompting || this.awaiting) { this.lastSpeechAt = now; this.hifdh.prompted(now); return []; }
     if (match && match.cursor !== this.lastCursor) {
-      if (this.lastCursor >= 0 && match.cursor > this.lastCursor) this.recited = true;
-      if (match.recited > 0) this.recited = true;
-      // The first match after locking only sets the start (no progress yet unless words were recited).
-      if (this.lastCursor >= 0 || match.recited > 0) { this.progressAt = now; this.promptsAtCursor = 0; }
       this.lastCursor = match.cursor;
       this.words = Math.max(this.words, match.recited);
       const a = match.cursor > 0 ? o.ayahOfToken?.(match.cursor - 1) : null;
       if (a) this.maxAyah = Math.max(this.maxAyah, a);
     }
-    const quietFor = now - Math.max(this.lastSpeechAt, this.progressAt, this.lastPromptAt);
     const quiet = voiced == null || voiced < 0.35;
 
     // Complete silence for the idle time → back to listening, log what was recited.
-    if (quiet && now - Math.max(this.lastSpeechAt, this.progressAt, this.lastPromptAt) >= this.config.idleMs) {
+    if (quiet && now - Math.max(this.lastSpeechAt, this.hifdh.lastActivity()) >= this.config.idleMs) {
       const entry = this.entry(now);
       return [{ type: "idle", entry }, ...this.enterIdle(now)];
     }
-    if (!match || !this.recited || match.done) return [];
-
-    const run = trailingErrors(match.statuses, match.cursor);
-    if (run >= MISTAKE_RUN && quiet && quietFor >= MISTAKE_PAUSE_MS && this.mistakePromptedAt !== match.cursor) {
-      this.mistakePromptedAt = match.cursor; this.lastPromptAt = now; this.prompts++;
-      return [{ type: "prompt", token: match.cursor - run, reason: "mistake", mode: this.config.promptMode }];
-    }
-    const lastWasRecitation = this.progressAt >= this.lastSpeechAt - 1500;
-    const triedAgain = this.promptsAtCursor === 0 || this.lastSpeechAt > this.lastPromptAt;
-    if (quiet && quietFor >= this.config.silenceMs && lastWasRecitation && triedAgain && this.promptsAtCursor < 2) {
-      this.promptsAtCursor++; this.lastPromptAt = now; this.prompts++;
-      return [{ type: "prompt", token: continuationToken(match), reason: "stall", mode: this.config.promptMode }];
-    }
-    return [];
+    if (!match || !o.tokensPerVerse?.length) return [];
+    const p = this.hifdh.tick({ now, match, layout: verseLayout(o.tokensPerVerse), voiced });
+    if (!p) return [];
+    this.awaiting = true; this.prompts++;
+    this.hifdh.prompted(now);
+    return [{ type: "prompt", verse: p.verse, reason: p.reason }];
   }
 
-  /** Manual «repeat the last prompt» (headset button): the prompt for the current place again. */
-  repeat(now: number, match: LiveMatch | null | undefined): HandsFreeEvent[] {
-    if (this.state !== "ACTIVE_MEMORIZATION" || !match) return [];
-    this.lastPromptAt = now; this.prompts++;
-    return [{ type: "prompt", token: continuationToken(match), reason: "stall", mode: this.config.promptMode }];
+  /** Manual «repeat» (headset button): the verse being recited, in full. */
+  repeat(now: number, match: LiveMatch | null | undefined, tokensPerVerse?: readonly number[]): HandsFreeEvent[] {
+    if (this.state !== "ACTIVE_MEMORIZATION" || !match || !tokensPerVerse?.length) return [];
+    const layout = verseLayout(tokensPerVerse);
+    const verse = layout.tokenVerse[Math.min(match.cursor, layout.tokenVerse.length - 1)] ?? 0;
+    this.awaiting = true; this.prompts++;
+    this.hifdh.prompted(now);
+    return [{ type: "prompt", verse, reason: "stallInVerse" }];
   }
 
   private entry(now: number): HandsFreeLogEntry | null {
-    if (!this.located || !this.recited) return null;
+    if (!this.located || !this.hifdh.hasRecited() && this.words === 0) return null;
     return { at: now, surah: this.located.surah, fromAyah: this.located.ayah, toAyah: Math.max(this.located.ayah, this.maxAyah), words: this.words, prompts: this.prompts };
   }
 }

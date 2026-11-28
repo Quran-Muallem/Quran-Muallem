@@ -11,7 +11,6 @@
  * verse audio cut to the words (Quran.com word timings; offline: the verse file, cut proportionally),
  * faded in softly; recognition pauses while a prompt plays so the prompt is not taken for the reader.
  */
-import { cn } from "@/lib/utils";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Clock3, Play, Smartphone, Square, Volume2 } from "lucide-react";
 import { GlowStart, PlacementCard, PrayerCard, RakahDots, StudioCard, StudioShell, StudioSlider, studioChoice } from "@/components/companion/Studio";
@@ -27,8 +26,8 @@ import { RECITERS, getReciter } from "@/lib/reciterManager";
 import { backgroundAudio, stopSheikhAudio } from "@/lib/audioPlayback";
 import { getSurahMeta } from "@/lib/quranService";
 import {
-  DEFAULT_SALAT_CONFIG, SILENCE_RANGE_MS, SalatPrayerTracker, promptSpan, salatVerse, trailingErrors,
-  type PromptMode, type SalatEvent, type SalatState, type SalatVerse,
+  DEFAULT_SALAT_CONFIG, SILENCE_RANGE_MS, SalatPrayerTracker, verseSpan, salatVerse, trailingErrors,
+  type SalatEvent, type SalatState, type SalatVerse,
 } from "@/lib/SalatPrayerTracker";
 import {
   MotionCore, QIYAM_OPTIONS, fatihaOnlyRakah, requestMotionPermission, startMotionSensors, targetRakaat,
@@ -36,12 +35,17 @@ import {
 } from "@/lib/SalatMotionTracker";
 import { assetUrl } from "@/lib/assets";
 import { playPrompt, stopPrompt } from "@/lib/sheikhPrompt";
+import { type HifdhReason } from "@/lib/hifdhCorrection";
+import { HifdhPromptLine, HifdhRuleNote } from "@/components/companion/HifdhNote";
 
 /** Sheikhs with verse audio and word timings (prompts of a few words need the timings). */
 export const SALAT_RECITERS = RECITERS.filter((r) => r.quranComId != null);
 const STORE_KEY = "hifz.salat.v1";
+const PREFS_VERSION = 58;
 type SalatPrefs = {
-  reciterId: string; silenceMs: number; promptMode: PromptMode; volume: number;
+  reciterId: string; silenceMs: number; volume: number;
+  /** v58: settings saved before the Hifdh correction start with the new 1-second delay. */
+  v?: number;
   /** v43: which prayer, rakʿāt of Qiyām al-Layl (null = open), where the phone is (none = no sensors). */
   prayer: PrayerId; qiyamCount: number | null; placement: Placement | "none";
 };
@@ -51,7 +55,7 @@ const PLACEMENTS: (Placement | "none")[] = ["chest", "trousers", "jacket", "none
 function loadPrefs(globalReciter: string): SalatPrefs {
   const fallback: SalatPrefs = {
     reciterId: SALAT_RECITERS.some((r) => r.id === globalReciter) ? globalReciter : "alafasy",
-    silenceMs: DEFAULT_SALAT_CONFIG.silenceMs, promptMode: DEFAULT_SALAT_CONFIG.promptMode, volume: 0.45,
+    silenceMs: DEFAULT_SALAT_CONFIG.silenceMs, volume: 0.45, v: PREFS_VERSION,
     prayer: "qiyam", qiyamCount: null, placement: "none",
   };
   try {
@@ -59,8 +63,8 @@ function loadPrefs(globalReciter: string): SalatPrefs {
     if (!raw) return fallback;
     return {
       reciterId: SALAT_RECITERS.some((r) => r.id === raw.reciterId) ? raw.reciterId! : fallback.reciterId,
-      silenceMs: Math.min(SILENCE_RANGE_MS[1], Math.max(SILENCE_RANGE_MS[0], Number(raw.silenceMs) || fallback.silenceMs)),
-      promptMode: raw.promptMode === "ayah" ? "ayah" : "words",
+      silenceMs: raw.v !== PREFS_VERSION ? fallback.silenceMs : Math.min(SILENCE_RANGE_MS[1], Math.max(SILENCE_RANGE_MS[0], Number(raw.silenceMs) || fallback.silenceMs)),
+      v: PREFS_VERSION,
       volume: Math.min(1, Math.max(0.05, Number(raw.volume) || fallback.volume)),
       prayer: PRAYERS.includes(raw.prayer as PrayerId) ? raw.prayer as PrayerId : fallback.prayer,
       qiyamCount: (QIYAM_OPTIONS as readonly (number | null)[]).includes(raw.qiyamCount ?? null) ? raw.qiyamCount ?? null : null,
@@ -142,8 +146,9 @@ export function SalatModeView({ onClose, switcher }: { onClose: () => void; swit
   useEffect(() => { void loadMushaf().then(setMushaf).catch(() => {}); void loadQuranPhonemes().catch(() => {}); }, []);
   useEffect(() => () => { stopPrompt(); }, []);
 
-  // Targets: al-Fātiḥah while it is recited / between rakʿāt (never judged), the located passage after it.
-  const fatiha = useMemo(() => (mushaf ? Array.from({ length: 7 }, (_, i) => salatVerse(1, i + 1, mushaf.words(1, i + 1))) : []), [mushaf]);
+  // Targets: al-Fātiḥah (v58: judged for memorisation, from `fatihaFrom` after a prompt), the located passage after it.
+  const [fatihaFrom, setFatihaFrom] = useState(1);
+  const fatiha = useMemo(() => (mushaf ? Array.from({ length: 8 - fatihaFrom }, (_, i) => salatVerse(1, fatihaFrom + i, mushaf.words(1, fatihaFrom + i))) : []), [mushaf, fatihaFrom]);
   const active = phase.state === "ACTIVE_SURAH_TRACKING" && verses.length ? verses : fatiha;
   const targets = useMemo(() => active.map((v) => v.words.join(" ")), [active]);
   const tokens = useMemo(() => targets.flatMap((s) => s.split(" ")), [targets]);
@@ -151,11 +156,11 @@ export function SalatModeView({ onClose, switcher }: { onClose: () => void; swit
   // v49: background — the prayer is followed with the screen off / phone in the pocket
   const rec = useRecitation(targets, { phonemeRefs: refs, forceLive: true, keepAudio: false, background: true });
 
-  const tracker = useRef(new SalatPrayerTracker({ silenceMs: prefs.silenceMs, promptMode: prefs.promptMode }));
-  useEffect(() => { tracker.current.setConfig({ silenceMs: prefs.silenceMs, promptMode: prefs.promptMode }); }, [prefs.silenceMs, prefs.promptMode]);
+  const tracker = useRef(new SalatPrayerTracker({ silenceMs: prefs.silenceMs }));
+  useEffect(() => { tracker.current.setConfig({ silenceMs: prefs.silenceMs }); }, [prefs.silenceMs]);
 
-  const live = useRef({ rec, verses, tokens, prefs, mushaf, prompting });
-  live.current = { rec, verses, tokens, prefs, mushaf, prompting };
+  const live = useRef({ rec, verses, active, tokens, prefs, mushaf, prompting });
+  live.current = { rec, verses, active, tokens, prefs, mushaf, prompting };
   /** Transcript seen right before a rebase: ignored until the rebased transcript arrives. */
   const stale = useRef<string | null>(null);
 
@@ -170,6 +175,7 @@ export function SalatModeView({ onClose, switcher }: { onClose: () => void; swit
     for (const e of events) {
       if (e.type === "state") {
         setPhase({ state: e.state, rakah: e.rakah });
+        setFatihaFrom(1);
         if (e.state !== "ACTIVE_SURAH_TRACKING") setVerses([]);
         if (e.state === "IN_RUKU_OR_SUJUD") { stopPrompt(); motion.current?.speechCue(performance.now()); }
       } else if (e.type === "rebase") {
@@ -177,28 +183,46 @@ export function SalatModeView({ onClose, switcher }: { onClose: () => void; swit
         if (e.pos > 0) live.current.rec.rebaseBy(e.pos);
         live.current.rec.forgetMistakes();
       } else if (e.type === "prompt") {
-        void prompt(e.token, e.reason, e.mode);
+        void prompt(e.verse, e.reason);
       }
     }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const prompt = useCallback(async (token: number, reason: "stall" | "mistake", mode: PromptMode) => {
-    const { verses: vs, prefs: p, rec: r } = live.current;
-    const span = promptSpan(vs, token, mode, reason);
-    if (!span) return;
+  /**
+   * v58: the Sheikh recites the whole verse (calmly faded in), then that verse is judged afresh with a new
+   * transcript and listening goes on at once — the same mistake brings him again.
+   */
+  const [lastReason, setLastReason] = useState<HifdhReason | null>(null);
+  const prompt = useCallback(async (verse: number, reason: HifdhReason) => {
+    const { active: vs, prefs: p, rec: r } = live.current;
+    const span = verseSpan(vs, verse);
+    const done = () => tracker.current.retry(Date.now());
+    if (!span) return done();
     // v51 hard lockout: with the sensors on, prompt only while standing upright (qiyām, θ < 25°) —
     // never in rukūʿ, sujūd or the tashahhud, whatever the speech engine thinks.
     const m = motion.current;
-    if (m?.calibrated && (m.posture !== "QIYAM" || m.tilt >= (m.placement === "trousers" ? 25 : 35))) return;
-    if (tracker.current.state === "IN_RUKU_OR_SUJUD") return;
-    setPrompting(true);
+    if (m?.calibrated && (m.posture !== "QIYAM" || m.tilt >= (m.placement === "trousers" ? 25 : 35))) return done();
+    if (tracker.current.state === "IN_RUKU_OR_SUJUD") return done();
+    setPrompting(true); setLastReason(reason);
     if (r.canPause) r.pause();
     try {
-      await playPrompt({ reciterId: p.reciterId, surah: span.surah, ayah: span.ayah, fromWord: span.fromWord, toWord: span.toWord, words: vs.find((v) => v.surah === span.surah && v.ayah === span.ayah)?.words.length ?? 1, volume: p.volume });
+      await playPrompt({ reciterId: p.reciterId, surah: span.surah, ayah: span.ayah, fromWord: span.fromWord, toWord: span.toWord, words: span.toWord, volume: p.volume });
     } catch { /* offline and not downloaded: stay silent */ }
-    if (r.canPause && tracker.current.state !== "IDLE") live.current.rec.resume();
+    // A new attempt from the prompted verse (only if the prayer is still in that recitation phase).
+    const { rec: r2, mushaf: mu } = live.current;
+    const st = tracker.current.state;
+    if (mu && (st === "RECITING_FATIHA" || st === "ACTIVE_SURAH_TRACKING")) {
+      if (span.surah === 1 && st === "RECITING_FATIHA") setFatihaFrom(span.ayah);
+      else if (st === "ACTIVE_SURAH_TRACKING") setVerses(versesFrom(mu, span.surah, span.ayah));
+      stale.current = r2.transcript;
+      const pos = rawLen();
+      if (pos > 0) r2.rebaseBy(pos);
+      r2.forgetMistakes();
+    }
+    done();
+    if (r2.canPause && tracker.current.state !== "IDLE") r2.resume();
     setPrompting(false);
-  }, []);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Test hook (e2e): what the engine heard and how it was judged.
   useEffect(() => { (window as unknown as { __salat?: unknown }).__salat = { kind: rec.transcriptKind, transcript: rec.transcript, cursor: rec.match.cursor, recited: rec.match.recited, state: tracker.current.state, located: tracker.current.located }; });
@@ -271,7 +295,7 @@ export function SalatModeView({ onClose, switcher }: { onClose: () => void; swit
       last = now;
       const { rec: r, prefs: p, prompting: busy } = live.current;
       if (!r.listening || r.paused && !busy) return;
-      apply(tracker.current.tick({ now, match: r.match, voiced: r.voicedLast(p.silenceMs / 1000), prompting: busy }));
+      apply(tracker.current.tick({ now, match: r.match, voiced: r.voicedLast(p.silenceMs / 1000), prompting: busy, tokensPerVerse: live.current.active.map((v) => v.tokenWord.length) }));
     };
     const id = setInterval(step, 250);
     window.addEventListener("qm:mic-tick", step); // v49: keeps going with the screen off
@@ -360,7 +384,7 @@ export function SalatModeView({ onClose, switcher }: { onClose: () => void; swit
     stopPrompt(); stopSheikhAudio();
     userStop.current = false;
     stale.current = null;
-    tracker.current = new SalatPrayerTracker({ silenceMs: prefs.silenceMs, promptMode: prefs.promptMode });
+    tracker.current = new SalatPrayerTracker({ silenceMs: prefs.silenceMs });
     apply(tracker.current.start(Date.now()));
     tracker.current.setPassive(false);
     setRunning(true);
@@ -414,7 +438,7 @@ export function SalatModeView({ onClose, switcher }: { onClose: () => void; swit
           <span className="h-2.5 w-2.5 rounded-full transition-colors duration-700" style={{ background: dot, boxShadow: `0 0 18px ${dot}` }} aria-hidden="true" />
           <p className={`${ar ? "font-arabic text-2xl" : "text-xl"} leading-relaxed text-neutral-500`} data-salat-status="">{t(STATUS[phase.state])}</p>
           {located && <p className="font-arabic text-sm text-neutral-700" data-salat-surah={verses[0]!.surah}>{`سورة ${located.nameArabic}`}</p>}
-          {prompting && <p className="text-xs text-amber-900/80" data-salat-prompting="">{t("salatPrompting")}</p>}
+          {prompting && <HifdhPromptLine reason={lastReason} className="text-xs text-amber-900/80" data={{ "data-salat-prompting": "" }} />}
           {extraWarn && (
             <p className={`${ar ? "font-arabic text-lg" : "text-base"} max-w-xs rounded-2xl border border-amber-700/60 px-4 py-3 leading-relaxed text-amber-500`} role="alert" data-salat-extra="">
               {t("salatExtraWarn").replace("{prayer}", ar ? PRAYER_AR[prefs.prayer] : t(PRAYER_KEY[prefs.prayer]))}
@@ -493,16 +517,7 @@ export function SalatModeView({ onClose, switcher }: { onClose: () => void; swit
         </div>
         <StudioSlider id="salat-silence" label={t("salatSilence")} value={prefs.silenceMs} display={`${(prefs.silenceMs / 1000).toFixed(1)} s`}
           min={SILENCE_RANGE_MS[0]} max={SILENCE_RANGE_MS[1]} step={500} onChange={(v) => setPrefs({ silenceMs: v })} data={{ "data-salat-silence": "" }} />
-        <p className="text-[0.98rem] font-semibold sx-ink">{t("salatPromptLength")}</p>
-        <div className="grid grid-cols-2 gap-2" role="radiogroup">
-          {(["words", "ayah"] as const).map((m) => (
-            <button key={m} type="button" role="radio" aria-checked={prefs.promptMode === m} onClick={() => setPrefs({ promptMode: m })} data-salat-mode={m} className={studioChoice(prefs.promptMode === m)}>
-              {/* v55: localized in all 13 languages (was hard-coded Arabic) */}
-              <span className={cn("block font-bold", language === "ar" || language === "ur" ? "font-arabic" : undefined)}>{t(m === "words" ? "promptWords" : "promptAyah")}</span>
-              <span className="block text-xs font-medium opacity-75">{t(m === "words" ? "promptWordsSub" : "promptAyahSub")}</span>
-            </button>
-          ))}
-        </div>
+        <HifdhRuleNote />
         <StudioSlider id="salat-volume" label={<><Volume2 className="h-4 w-4" />{t("salatVolume")}</>} value={Math.round(prefs.volume * 100)} display={`${Math.round(prefs.volume * 100)} %`}
           min={5} max={100} step={5} onChange={(v) => setPrefs({ volume: v / 100 })} data={{ "data-salat-volume": "" }} />
       </StudioCard>
