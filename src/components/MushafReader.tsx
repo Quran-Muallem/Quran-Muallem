@@ -110,7 +110,6 @@ export function MushafReader({ surahId, focusAyah, focusMode, mark, jumpId = 0, 
   /** Mistakes and totals of the running session, across automatic page turns. */
   const sessionReview = useRef<{ items: ReviewItem[]; stats: { correct: number; near: number; wrong: number } }>({ items: [], stats: { correct: 0, near: 0, wrong: 0 } });
   /** Verses («s:a») whose saved colours are hidden after «إعادة» until they are recited again (v38). */
-  const [cleared, setCleared] = useState<ReadonlySet<string>>(() => new Set());
   /** «أعد الآية» / «أعد التلاوة»: start the microphone once the view has settled. */
   const [retryAt, setRetryAt] = useState<number | null>(null);
   /** Words revealed with the hint button (memorization). */
@@ -251,8 +250,6 @@ export function MushafReader({ surahId, focusAyah, focusMode, mark, jumpId = 0, 
       return { key: k, status: st === "CORRECT" && hintsRef.current.has(k) ? "WARNING" : st, heard: m.heard[tk] ?? null };
     });
     store.commitWords(recited, mode, "mushaf", { continues: true });
-    const judgedVerses = new Set(recited.filter((r) => r.status !== "PENDING").map((r) => r.key.slice(0, r.key.lastIndexOf(":"))));
-    if (judgedVerses.size) setCleared((c) => (c.size ? new Set([...c].filter((v) => !judgedVerses.has(v))) : c));
     // v38: the session's red / orange words for the review after the stop.
     {
       const acc = sessionReview.current;
@@ -347,15 +344,16 @@ export function MushafReader({ surahId, focusAyah, focusMode, mark, jumpId = 0, 
   }, [page, mode, startIdx]); // eslint-disable-line react-hooks/exhaustive-deps
   /**
    * v38 «إعادة»: start again from scratch on this page — the running recitation is dropped (nothing saved),
-   * timer and score go back to 0, the page shows no colours (saved colours of its verses are hidden until
-   * they are recited again), hints and messages are cleared. The view stays where it is.
+   * timer and score go back to 0, hints and messages are cleared, the view stays where it is. v59: the
+   * saved colours of every verse of the page are deleted (not just hidden), so no red / orange ring comes
+   * back when the reader starts again, turns the page or reopens the app; memorisation masks every verse.
    */
   const resetSession = () => {
     player.pause();
     reset();
     setLiveShown(false); setSaved(null); setWordFix(null); setReview(null); setReviewReady(null); setCompleted(null);
     setHints(new Set());
-    setCleared(new Set(verses.map((v) => `${v.surah}:${v.ayah}`)));
+    store.clearVerses(verses.map((v) => `${v.surah}:${v.ayah}`));
     sessionReview.current = { items: [], stats: { correct: 0, near: 0, wrong: 0 } };
     openParts.current = new Map(); savedVerses.current = new Set();
     store.startSession(); store.endSession();
@@ -444,7 +442,6 @@ export function MushafReader({ surahId, focusAyah, focusMode, mark, jumpId = 0, 
     const saved = () => {
       const m0 = colorsFor(colors, pageKeys);
       if (!showPast) for (const [k, st] of m0) if (st === "ERROR" || st === "WARNING") m0.delete(k);
-      if (cleared.size) for (const k of [...m0.keys()]) if (cleared.has(k.slice(0, k.lastIndexOf(":")))) m0.delete(k); // after «إعادة»
       return m0;
     };
     // «كشف الأخطاء» off: no word is marked red / orange at all.
@@ -459,7 +456,7 @@ export function MushafReader({ surahId, focusAyah, focusMode, mark, jumpId = 0, 
     for (const [k, st] of mergeLive(colors, keys, live, reached)) map.set(k, st);
     for (const k of keys) if (reached.has(k.slice(0, k.lastIndexOf(":"))) && map.get(k) === "PENDING") map.delete(k);
     return plain(map);
-  }, [rec.listening, rec.processing, liveShown, colors, pageKeys, keys, tokenOfKey, keyOfToken, rec.liveStatuses, rec.match.cursor, showPast, detectErrors, cleared]);
+  }, [rec.listening, rec.processing, liveShown, colors, pageKeys, keys, tokenOfKey, keyOfToken, rec.liveStatuses, rec.match.cursor, showPast, detectErrors]);
   // Remember the view for the next visit of this tab (the colours themselves live in RecitationContext).
   useEffect(() => {
     store.mushaf = { surahId, focusAyah, jumpId, page, mode, selected, hints: [...hints] };

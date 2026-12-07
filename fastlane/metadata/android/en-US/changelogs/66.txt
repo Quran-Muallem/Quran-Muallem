@@ -1,0 +1,4 @@
+New in Quran Muallem 1.25.1:
+• "Start over" now really starts fresh: all red and orange marks on the page are cleared, memorised verses are hidden again, and timer and accuracy reset.
+• Mistakes turn red right away while you recite – no waiting for the end of the verse.
+• The Sheikh's immediate correction is now off by default. Turn it on in Settings → Recitation.

@@ -1,0 +1,4 @@
+Nouveau dans Quran Muallem 1.25.1 :
+• « Recommencer » repart vraiment de zéro : toutes les marques rouges et orange de la page disparaissent, les versets mémorisés sont de nouveau masqués, chrono et précision sont remis à zéro.
+• Les erreurs deviennent rouges aussitôt pendant la récitation, sans attendre la fin du verset.
+• La correction immédiate du Cheikh est désormais désactivée par défaut (Réglages → Récitation).

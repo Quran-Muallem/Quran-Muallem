@@ -47,7 +47,10 @@ export type AppSettings = {
   /** v30 settings. */
   /** «كشف الأخطاء»: mark wrong / unclear words while reciting (off → no red / orange, no mistake alert). */
   errorDetection: boolean;
-  /** v53: stop at a mistaken word at once (red, Tajweed note, Sheikh's word) instead of after the verse. */
+  /**
+   * v53 «تصحيح الشيخ الفوري»: at a mistaken word the recording pauses and the Sheikh says it. v59: only the
+   * Sheikh's interruption — the red / orange colours show at once in any case. Off by default.
+   */
   instantCorrection: boolean;
   /** «تظليل الأخطاء الماضية»: show the saved colours of earlier recitations (red / orange) in the Mushaf. */
   showPastMistakes: boolean;
@@ -110,7 +113,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   dailyReminder: false,
   dailyReminderTime: "20:00",
   errorDetection: true,
-  instantCorrection: true,
+  instantCorrection: false,
   showPastMistakes: true,
   mistakeSound: false,
   mistakeSoundType: "tone",

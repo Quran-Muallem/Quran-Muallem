@@ -1,0 +1,4 @@
+Neu in Quran Muallem 1.25.1:
+• „Neu starten“ beginnt jetzt wirklich von vorn: alle roten und orangen Markierungen der Seite verschwinden, Auswendig-Verse werden wieder verdeckt, Timer und Genauigkeit starten neu.
+• Fehler werden sofort beim Rezitieren rot – ohne auf das Ende der Āya zu warten.
+• Die Sofortkorrektur durch den Scheich ist jetzt standardmäßig aus. Einschalten unter Einstellungen → Rezitation.

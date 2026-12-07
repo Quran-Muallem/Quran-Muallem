@@ -1,0 +1,4 @@
+Baru di Quran Muallem 1.25.1:
+• "Mulai ulang" kini benar-benar mulai dari awal: semua tanda merah dan oranye di halaman dihapus, ayat hafalan disembunyikan lagi, waktu dan akurasi diatur ulang.
+• Kesalahan langsung berwarna merah saat membaca – tanpa menunggu akhir ayat.
+• Koreksi langsung Syekh kini mati secara bawaan. Aktifkan di Pengaturan → Tilawah.

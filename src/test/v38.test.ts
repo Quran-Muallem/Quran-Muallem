@@ -1,28 +1,22 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
-import { deferLiveMistakes, tokenVerses } from "@/lib/liveMistakes";
+import { instantLiveMistakes } from "@/lib/liveMistakes";
 import { diagnoseWord } from "@/lib/tajweedAnalyzer";
 import { parseTajweedVerse } from "@/lib/tajweedColors";
 import { cleanSettings, DEFAULT_SETTINGS } from "@/lib/settings";
 import { TAFSIRS } from "@/lib/quranContent";
 import type { LiveStatus } from "@/lib/quranMatcher";
 
-describe("v38 · no premature red while reciting", () => {
-  const verses = tokenVerses(["a b c", "d e", "f g h"]);
-  it("maps tokens to verses", () => expect(verses).toEqual([0, 0, 0, 1, 1, 2, 2, 2]));
-  it("mistakes of the verse being recited stay neutral, finished verses show them", () => {
-    const st: LiveStatus[] = ["CORRECT", "ERROR", "CORRECT", "WARNING", "ERROR", "PENDING", "PENDING", "PENDING"];
-    // cursor in verse 1 (token 4): verse 0 finished, verse 1 still being recited
-    expect(deferLiveMistakes(st, verses, 4)).toEqual(["CORRECT", "ERROR", "CORRECT", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING"]);
-    // cursor moved into verse 2: verse 1 is final now
-    expect(deferLiveMistakes(st, verses, 5)).toEqual(st);
-    // everything recited
-    expect(deferLiveMistakes(st, verses, 8)).toEqual(st);
+describe("v59 · mistakes show at once while reciting (no waiting for the verse end)", () => {
+  const st: LiveStatus[] = ["CORRECT", "ERROR", "CORRECT", "WARNING", "ERROR", "PENDING", "PENDING", "PENDING"];
+  it("a wrong word behind the cursor is red in the middle of the verse", () => {
+    expect(instantLiveMistakes([...st], 4)).toEqual(["CORRECT", "ERROR", "CORRECT", "WARNING", "PENDING", "PENDING", "PENDING", "PENDING"]);
   });
-  it("green shows at once", () => {
-    const st: LiveStatus[] = ["CORRECT", "CORRECT", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING"];
-    expect(deferLiveMistakes(st, verses, 2)).toEqual(st);
+  it("the word being said stays neutral until the reciter moves on", () => {
+    expect(instantLiveMistakes([...st], 1)[1]).toBe("PENDING");
+    expect(instantLiveMistakes([...st], 2)[1]).toBe("ERROR");
   });
+  it("green shows at once", () => expect(instantLiveMistakes(["CORRECT", "CORRECT", "PENDING"], 1)).toEqual(["CORRECT", "CORRECT", "PENDING"]));
 });
 
 describe("v38 · what went wrong in a word (from the phonemes)", () => {

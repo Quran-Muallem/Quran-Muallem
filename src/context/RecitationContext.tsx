@@ -125,6 +125,18 @@ export function createRecitationStore({ persist = true }: { persist?: boolean } 
       }
       save();
     },
+    /**
+     * v59 «إعادة / Neu starten»: forget the colours of these verses («surah:ayah») for good: red / orange
+     * rings, green, revealed words. The page starts from zero, also after a page change or a restart.
+     */
+    clearVerses(verses: Iterable<string>) {
+      const drop = new Set(verses);
+      if (!drop.size) return;
+      const next = new Map(colors.get());
+      for (const k of next.keys()) if (drop.has(k.slice(0, k.lastIndexOf(":")))) next.delete(k);
+      colors.set(next);
+      save();
+    },
     /** Forget every colour (tests; "delete all data" removes the database itself). */
     clearColors() { colors.set(new Map()); activeRange.set(null); save(); },
     /** A new recitation starts (microphone on, not an automatic page turn). */

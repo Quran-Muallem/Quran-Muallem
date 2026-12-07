@@ -1,0 +1,4 @@
+Quran Muallem 1.25.1'de yeni:
+• "Yeniden başla" artık gerçekten sıfırdan başlıyor: sayfadaki tüm kırmızı ve turuncu işaretler silinir, ezber ayetleri yeniden gizlenir, süre ve doğruluk sıfırlanır.
+• Hatalar okurken hemen kırmızı olur – ayetin sonu beklenmez.
+• Şeyh'in anında düzeltmesi artık varsayılan olarak kapalı. Ayarlar → Tilavet'ten açabilirsiniz.

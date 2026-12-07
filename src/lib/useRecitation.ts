@@ -58,7 +58,7 @@ export function useRecitation(targets: readonly string[], { onSessionEnd, phonem
   // shared with the Tasmīʿ view (useLiveJudgement.ts).
   const { match, segMatch, lock, setLock, liveStatuses, ident } = useLiveJudgement({
     targets, refs: phonemeRefs, transcript, phonemeText: useWhisper && textEngine === "phonemes",
-    final: !whisper.recording, listening, instant: useSettings().instantCorrection,
+    final: !whisper.recording, listening,
   });
 
   // Reset (v38 «إعادة»): the session is dropped, nothing of it is saved.

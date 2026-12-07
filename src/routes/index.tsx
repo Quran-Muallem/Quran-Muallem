@@ -500,7 +500,7 @@ export function PracticeScreen({ target, onTargetChange }: { target: PracticeTar
   // shared with the Mushaf (useLiveJudgement.ts).
   const { match, lock, setLock, liveStatuses, ident } = useLiveJudgement({
     targets: texts, refs, transcript, phonemeText: useWhisper && textKind === "phonemes",
-    final: !whisper.recording, listening, instant: settings.instantCorrection,
+    final: !whisper.recording, listening,
   });
   useEffect(() => { setLock(null); }, [texts, base]); // eslint-disable-line react-hooks/exhaustive-deps -- a new passage / jump: no lock
   const pendingFixP = useRef<number | null>(null);
@@ -524,8 +524,6 @@ export function PracticeScreen({ target, onTargetChange }: { target: PracticeTar
     const segs = k ? tajweedWords.get(k) : undefined;
     return segs && segs.map((x) => x.text).join("") === tokenTexts[i] ? segs : undefined;
   };
-  /** Verses («s:a») whose saved colours are hidden after «إعادة» until they are recited again (v38). */
-  const [cleared, setCleared] = useState<ReadonlySet<string>>(() => new Set());
   /** v38: review of the mistakes after the stop. */
   const [review, setReview] = useState<{ items: ReviewItem[]; stats: { correct: number; near: number; wrong: number } } | null>(null);
   const [retryAt, setRetryAt] = useState<number | null>(null);
@@ -544,10 +542,10 @@ export function PracticeScreen({ target, onTargetChange }: { target: PracticeTar
     return tokenKeys.map((k, i) => {
       // «كشف الأخطاء» off → no red / orange; «تظليل الأخطاء الماضية» off → earlier mistakes not shown.
       if (live && liveVerses.has(verse(owners[i] ?? null))) { const st = liveStatuses[i] ?? "PENDING"; return !settings.errorDetection && bad(st) ? "PENDING" : st; }
-      const st: LiveStatus = (k && !cleared.has(verse(k)) && colors.get(k)?.st) || "PENDING";
+      const st: LiveStatus = (k && colors.get(k)?.st) || "PENDING";
       return bad(st) && (!settings.showPastMistakes || !settings.errorDetection) ? "PENDING" : st;
     });
-  }, [listening, match.statuses, liveStatuses, match.cursor, tokenKeys, colors, cleared, settings.errorDetection, settings.showPastMistakes]);
+  }, [listening, match.statuses, liveStatuses, match.cursor, tokenKeys, colors, settings.errorDetection, settings.showPastMistakes]);
   // Light vibration when a word turns red/orange while reciting (recognition keeps running).
   useMistakeHaptics(liveStatuses, listening);
   const [wordFix, setWordFix] = useState<WordFix | null>(null);
@@ -615,7 +613,8 @@ export function PracticeScreen({ target, onTargetChange }: { target: PracticeTar
    * timer and score go back to 0 and the passage shows no colours (saved colours of these verses are hidden
    * until they are recited again).
    */
-  const resetSession = () => { reset(); setCleared(new Set(ayat.map((a) => `${target.surahId}:${a.number}`))); };
+  // v59 «إعادة»: the passage starts from zero (its saved colours are deleted, not just hidden).
+  const resetSession = () => { reset(); store.clearVerses(ayat.map((a) => `${target.surahId}:${a.number}`)); };
   // One-tap hint: each tap reveals exactly one more hidden word (the next one not yet recited or shown),
   // with no limit; recording and recognition keep running. A word shown by a hint counts as "almost right".
   const giveHint = () => {
@@ -787,8 +786,6 @@ export function PracticeScreen({ target, onTargetChange }: { target: PracticeTar
         recited.push({ key, status: st === "CORRECT" && latestHints.current.has(i) ? "WARNING" : st, heard: m.heard[i] ?? null });
       });
       store.commitWords(recited, target.mode, "practice");
-      const judgedVerses = new Set(recited.filter((r) => r.status !== "PENDING").map((r) => r.key.slice(0, r.key.lastIndexOf(":"))));
-      if (judgedVerses.size) setCleared((c) => (c.size ? new Set([...c].filter((v) => !judgedVerses.has(v))) : c));
       // v38: after the stop, the review of every red / orange word (not when the passage moves on).
       if (final && getSettings().errorDetection) {
         const words = a.flatMap((x) => x.text.split(" "));
@@ -952,7 +949,7 @@ export function PracticeScreen({ target, onTargetChange }: { target: PracticeTar
       {recognizer === "zipformer" && <p className="text-center text-xs leading-relaxed text-muted-foreground">{t("zfDisclaimer")}</p>}
       {review && !listening && (
         <SessionReview items={review.items} stats={review.stats} onClose={() => setReview(null)}
-          onRetryVerse={(_s, a) => { setReview(null); reset(); setCleared(new Set()); setRange(a, Math.max(a, to)); setRetryAt(Date.now()); }}
+          onRetryVerse={(_s, a) => { setReview(null); reset(); setRange(a, Math.max(a, to)); setRetryAt(Date.now()); }}
           onRetryAll={() => { setReview(null); resetSession(); setRetryAt(Date.now()); }}
           onDetails={(it) => { setReview(null); const i = tokenKeys.indexOf(it.key); if (i >= 0) tapWord(i); }} />
       )}

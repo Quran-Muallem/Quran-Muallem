@@ -1,0 +1,4 @@
+Novedades en Quran Muallem 1.25.1:
+• «Empezar de nuevo» ahora empieza de verdad desde cero: se borran todas las marcas rojas y naranjas de la página, los versículos memorizados se ocultan otra vez y se reinician tiempo y precisión.
+• Los errores se ponen en rojo al instante mientras recitas, sin esperar al final de la aleya.
+• La corrección inmediata del Jeque ahora está desactivada por defecto (Ajustes → Recitación).
